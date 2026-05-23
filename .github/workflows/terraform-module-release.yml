@@ -1,0 +1,65 @@
+name: Terraform Module Release (reusable)
+
+# Reusable workflow that runs when a `v*.*.*` tag is pushed to a module repo.
+# Enforces:
+#   - VERSION file content equals the tag (minus the leading v).
+#   - CHANGELOG.md has an entry for the version.
+# Then cuts a GitHub release populated with the changelog entry.
+
+on:
+  workflow_call:
+    inputs:
+      version_file:
+        description: Path to the VERSION file relative to module root
+        required: false
+        type: string
+        default: VERSION
+      changelog_file:
+        description: Path to the CHANGELOG file relative to module root
+        required: false
+        type: string
+        default: CHANGELOG.md
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Cut release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify VERSION matches tag
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          FILE_VERSION="$(cat "${{ inputs.version_file }}" | tr -d '[:space:]')"
+          if [ "$TAG_VERSION" != "$FILE_VERSION" ]; then
+            echo "::error::Tag $TAG_VERSION does not match ${{ inputs.version_file }} ($FILE_VERSION)"
+            exit 1
+          fi
+
+      - name: Verify CHANGELOG has an entry
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if ! grep -q "^## \[$TAG_VERSION\]" "${{ inputs.changelog_file }}"; then
+            echo "::error::${{ inputs.changelog_file }} has no entry for $TAG_VERSION"
+            exit 1
+          fi
+
+      - name: Extract release notes
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          awk "/^## \[$TAG_VERSION\]/{flag=1;next}/^## \[/{flag=0}flag" \
+            "${{ inputs.changelog_file }}" > release-notes.md
+          echo "Release notes:" && cat release-notes.md
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          body_path: release-notes.md
+          draft: false
+          prerelease: false

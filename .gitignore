@@ -1,0 +1,6 @@
+.DS_Store
+.idea/
+.vscode/
+*.swp
+# Internal review artifacts (pre-cert findings)
+REVIEW.md

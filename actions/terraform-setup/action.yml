@@ -1,0 +1,42 @@
+name: Terraform Setup
+description: >-
+  Standard MTKP platform setup for any job that touches a Terraform module:
+  checkout, terraform install (pinned), optional fmt check, optional init.
+
+inputs:
+  terraform_version:
+    description: Terraform CLI version
+    required: false
+    default: "1.7.5"
+  working_directory:
+    description: Where to run the optional init
+    required: false
+    default: "."
+  run_fmt_check:
+    description: Run `terraform fmt -check -recursive` from working_directory
+    required: false
+    default: "true"
+  run_init:
+    description: Run `terraform init -backend=false` in working_directory
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ inputs.terraform_version }}
+        terraform_wrapper: false
+
+    - name: terraform fmt
+      if: inputs.run_fmt_check == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working_directory }}
+      run: terraform fmt -check -recursive
+
+    - name: terraform init (backend=false)
+      if: inputs.run_init == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working_directory }}
+      run: terraform init -backend=false

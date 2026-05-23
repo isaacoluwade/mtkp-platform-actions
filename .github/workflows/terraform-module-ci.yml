@@ -1,0 +1,159 @@
+name: Terraform Module CI (reusable)
+
+# Reusable workflow shared by every terraform-aws-* module in the MTKP
+# platform module library. Implements the three-layer testing pyramid:
+#
+#   Pass 1 (every PR + push):  fmt, validate, tflint, checkov, terraform test
+#   Pass 2 (push to main only): Terratest against real AWS via OIDC
+#
+# Per-module differences are exposed as inputs (see below). Module-specific
+# wrappers in each terraform-aws-* repo's .github/workflows/ci.yml call this
+# workflow and override only what differs.
+
+on:
+  workflow_call:
+    inputs:
+      terraform_version:
+        description: Terraform CLI version
+        required: false
+        type: string
+        default: "1.7.5"
+
+      go_version:
+        description: Go toolchain version (used by Terratest)
+        required: false
+        type: string
+        default: "1.22"
+
+      terratest_enabled:
+        description: Run Terratest against real AWS on push-to-main
+        required: false
+        type: boolean
+        default: true
+
+      terratest_timeout_minutes:
+        description: Max minutes the Terratest job is allowed to run
+        required: false
+        type: number
+        default: 15
+
+      aws_region:
+        description: Primary AWS region for Terratest
+        required: false
+        type: string
+        default: "us-east-1"
+
+      aws_dr_region:
+        description: DR AWS region for Terratest (empty = module doesn't support DR)
+        required: false
+        type: string
+        default: ""
+
+      tflint_config_path:
+        description: Path to tflint config relative to the module root
+        required: false
+        type: string
+        default: ".tflint.hcl"
+
+      checkov_config_path:
+        description: Path to checkov config relative to the module root
+        required: false
+        type: string
+        default: ".checkov.yaml"
+
+      skip_examples_check:
+        description: Skip `terraform validate` on the examples/ subdirectories
+        required: false
+        type: boolean
+        default: false
+
+    secrets:
+      AWS_OIDC_ROLE_ARN:
+        description: ARN of the IAM role Terratest assumes via OIDC
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+jobs:
+  static-and-unit:
+    name: Static + unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive
+
+      - name: terraform init + validate (root)
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+      - name: terraform init + validate (examples)
+        if: ${{ !inputs.skip_examples_check }}
+        run: |
+          for dir in examples/*/; do
+            [ -d "$dir" ] || continue
+            echo "Validating $dir"
+            ( cd "$dir" && terraform init -backend=false && terraform validate )
+          done
+
+      - uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: latest
+
+      - name: tflint
+        run: |
+          tflint --init --config "$(pwd)/${{ inputs.tflint_config_path }}"
+          tflint --recursive --config "$(pwd)/${{ inputs.tflint_config_path }}"
+
+      - name: checkov
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: .
+          framework: terraform
+          config_file: ${{ inputs.checkov_config_path }}
+
+      - name: terraform test
+        run: terraform test
+
+  terratest:
+    name: Terratest (real AWS)
+    needs: static-and-unit
+    if: ${{ inputs.terratest_enabled && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(inputs.terratest_timeout_minutes) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go_version }}
+          cache-dependency-path: terratest/test/go.sum
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: go test (Terratest)
+        working-directory: terratest/test
+        env:
+          AWS_REGION: ${{ inputs.aws_region }}
+          AWS_DR_REGION: ${{ inputs.aws_dr_region }}
+        run: |
+          # Honor the workflow timeout but cap Go's own timeout slightly under it.
+          go test -v -timeout "$(( ${{ inputs.terratest_timeout_minutes }} - 1 ))m" ./...
