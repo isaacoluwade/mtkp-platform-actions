@@ -77,7 +77,79 @@ permissions:
   id-token: write
   pull-requests: write
 
+# Cancel an in-flight run on the same ref when a newer commit lands. Each
+# PR-push cancels its predecessor so we don't burn Terratest budget on
+# obsolete commits. main is excluded so post-merge CI runs to completion.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
+  # ────────────────────────────────────────────────────────────────────
+  # Pre-flight: VERSION + CHANGELOG sanity (matches CheckVersionStage).
+  # Runs on PRs only — fails loudly if VERSION was bumped without a
+  # matching CHANGELOG entry, or if the resulting tag already exists.
+  # ────────────────────────────────────────────────────────────────────
+  version-check:
+    name: Version + CHANGELOG check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Read VERSION on PR head
+        id: head
+        run: |
+          set -euo pipefail
+          VERSION="$(cat VERSION | tr -d '[:space:]')"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::VERSION ('$VERSION') is not MAJOR.MINOR.PATCH"; exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Read VERSION on main
+        id: base
+        run: |
+          set -euo pipefail
+          BASE_VERSION="$(git show origin/main:VERSION 2>/dev/null | tr -d '[:space:]' || echo '0.0.0')"
+          echo "version=$BASE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Base (main): $BASE_VERSION   Head (PR): ${{ steps.head.outputs.version }}"
+
+      - name: If VERSION bumped, ensure CHANGELOG has the entry
+        if: steps.head.outputs.version != steps.base.outputs.version
+        run: |
+          set -euo pipefail
+          if ! grep -q "^## \[${{ steps.head.outputs.version }}\]" CHANGELOG.md; then
+            echo "::error::VERSION bumped to ${{ steps.head.outputs.version }} but CHANGELOG.md has no '## [${{ steps.head.outputs.version }}]' entry. Bump them together."
+            exit 1
+          fi
+          echo "::notice::VERSION bumped ${{ steps.base.outputs.version }} → ${{ steps.head.outputs.version }} with matching CHANGELOG entry."
+
+      - name: If VERSION bumped, ensure the new tag doesn't already exist
+        if: steps.head.outputs.version != steps.base.outputs.version
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.head.outputs.tag }}"
+          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+            echo "::error::Tag $TAG already exists on remote. Pick a higher VERSION."
+            exit 1
+          fi
+
+      - name: If VERSION unchanged, ensure CHANGELOG wasn't bumped behind its back
+        if: steps.head.outputs.version == steps.base.outputs.version
+        run: |
+          set -euo pipefail
+          if git diff --name-only "origin/main...HEAD" -- CHANGELOG.md | grep -q .; then
+            if git diff "origin/main...HEAD" -- CHANGELOG.md | grep -q "^+## \["; then
+              echo "::error::CHANGELOG.md added a new '## [...]' entry but VERSION was not bumped. The two must move together."
+              exit 1
+            fi
+          fi
+
   static-and-unit:
     name: Static + unit
     runs-on: ubuntu-latest
@@ -128,7 +200,14 @@ jobs:
   terratest:
     name: Terratest (real AWS)
     needs: static-and-unit
-    if: ${{ inputs.terratest_enabled && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    # PR-time build validation (matches the CTC ADO pipeline's TerratestStage,
+    # which gates on `ne(Build.SourceBranch, 'refs/heads/main')`). We also
+    # support workflow_dispatch so a maintainer can re-run on demand.
+    # Post-merge runs to main DO NOT re-run Terratest — the PR already proved
+    # the apply works; running it again on main wastes budget on identical code.
+    if: >-
+      ${{ inputs.terratest_enabled
+          && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ fromJSON(inputs.terratest_timeout_minutes) }}
     steps:

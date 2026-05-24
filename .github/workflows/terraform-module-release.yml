@@ -1,10 +1,23 @@
 name: Terraform Module Release (reusable)
 
-# Reusable workflow that runs when a `v*.*.*` tag is pushed to a module repo.
-# Enforces:
-#   - VERSION file content equals the tag (minus the leading v).
-#   - CHANGELOG.md has an entry for the version.
-# Then cuts a GitHub release populated with the changelog entry.
+# Release-on-merge-to-main flow. Modeled on the CTC ADO pipeline's
+# GetVersionStage + CheckVersionStage + TagReleaseVerStage + MajorVersionCommunicationStage.
+#
+# Developer flow:
+#   1. Open a PR that bumps VERSION (e.g. 1.0.0 → 2.0.0) AND adds a matching
+#      `## [2.0.0] - YYYY-MM-DD` entry to CHANGELOG.md (plus the actual code change).
+#   2. terraform-module-ci.yml's version-check job validates the bump + changelog
+#      pairing at PR review time. Static + unit tests run.
+#   3. PR merges to main. This workflow runs:
+#      - Reads VERSION.
+#      - If tag v$VERSION already exists, skips (idempotent on re-runs).
+#      - Verifies the matching CHANGELOG entry is present.
+#      - Creates the annotated tag v$VERSION.
+#      - Creates the GitHub release using the CHANGELOG entry as the body.
+#      - If this is a major version bump (or the first release), emits a
+#        workflow notice for visibility.
+#
+# No manual `git tag && git push` ever needed.
 
 on:
   workflow_call:
@@ -19,47 +32,135 @@ on:
         required: false
         type: string
         default: CHANGELOG.md
+      enable_major_version_notice:
+        description: Emit a workflow notice on major version bumps
+        required: false
+        type: boolean
+        default: true
 
 permissions:
-  contents: write
+  contents: write   # tag + create release
 
 jobs:
   release:
-    name: Cut release
+    name: Tag + Release
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      released: ${{ steps.check.outputs.released }}
+      is_major: ${{ steps.major.outputs.is_major }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
-      - name: Verify VERSION matches tag
+      # ─── GetVersion ────────────────────────────────────────────────────
+      - name: Read VERSION
+        id: ver
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          FILE_VERSION="$(cat "${{ inputs.version_file }}" | tr -d '[:space:]')"
-          if [ "$TAG_VERSION" != "$FILE_VERSION" ]; then
-            echo "::error::Tag $TAG_VERSION does not match ${{ inputs.version_file }} ($FILE_VERSION)"
-            exit 1
+          set -euo pipefail
+          if [ ! -f "${{ inputs.version_file }}" ]; then
+            echo "::error::VERSION file not found at ${{ inputs.version_file }}"; exit 1
           fi
+          VERSION="$(cat "${{ inputs.version_file }}" | tr -d '[:space:]')"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::VERSION ('$VERSION') is not MAJOR.MINOR.PATCH"; exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: v$VERSION"
 
-      - name: Verify CHANGELOG has an entry
+      # ─── CheckVersion ──────────────────────────────────────────────────
+      - name: Check tag doesn't already exist
+        id: check
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          if ! grep -q "^## \[$TAG_VERSION\]" "${{ inputs.changelog_file }}"; then
-            echo "::error::${{ inputs.changelog_file }} has no entry for $TAG_VERSION"
+          set -euo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          if git rev-parse "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::notice::Tag $TAG already exists locally — VERSION unchanged. Skipping release."
+            echo "released=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+            echo "::notice::Tag $TAG already exists on remote. Skipping release."
+            echo "released=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "released=true" >> "$GITHUB_OUTPUT"
+          echo "Tag $TAG is new — proceeding."
+
+      # ─── Verify CHANGELOG entry ────────────────────────────────────────
+      - name: Verify CHANGELOG has an entry for this version
+        if: steps.check.outputs.released == 'true'
+        run: |
+          set -euo pipefail
+          if ! grep -q "^## \[${{ steps.ver.outputs.version }}\]" "${{ inputs.changelog_file }}"; then
+            echo "::error::${{ inputs.changelog_file }} has no '## [${{ steps.ver.outputs.version }}]' entry. VERSION and CHANGELOG must be bumped together."
             exit 1
           fi
 
       - name: Extract release notes
+        if: steps.check.outputs.released == 'true'
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          awk "/^## \[$TAG_VERSION\]/{flag=1;next}/^## \[/{flag=0}flag" \
-            "${{ inputs.changelog_file }}" > release-notes.md
-          echo "Release notes:" && cat release-notes.md
+          set -euo pipefail
+          awk -v v="${{ steps.ver.outputs.version }}" '
+            $0 ~ ("^## \\[" v "\\]") { flag=1; next }
+            /^## \[/ { flag=0 }
+            flag { print }
+          ' "${{ inputs.changelog_file }}" > release-notes.md
+          echo "── Release notes preview ──"
+          cat release-notes.md
+          echo "── end ──"
+
+      # ─── Major-version detection ───────────────────────────────────────
+      - name: Detect major-version bump
+        id: major
+        if: steps.check.outputs.released == 'true'
+        run: |
+          set -euo pipefail
+          CUR_MAJOR="$(echo "${{ steps.ver.outputs.version }}" | cut -d. -f1)"
+          PREV_TAG="$(git tag -l 'v*.*.*' --sort=-v:refname | head -n 1 || true)"
+          if [ -z "$PREV_TAG" ]; then
+            echo "is_major=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::First release for this repo — treating as major."
+            exit 0
+          fi
+          PREV_MAJOR="$(echo "${PREV_TAG#v}" | cut -d. -f1)"
+          if [ "$CUR_MAJOR" != "$PREV_MAJOR" ]; then
+            echo "is_major=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Major version bump: $PREV_TAG → ${{ steps.ver.outputs.tag }}"
+          else
+            echo "is_major=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ─── Tag + push (TagReleaseVer equivalent) ─────────────────────────
+      - name: Create + push tag
+        if: steps.check.outputs.released == 'true'
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "$TAG"
 
       - name: Create GitHub release
+        if: steps.check.outputs.released == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ github.ref_name }}
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.tag }}
           body_path: release-notes.md
           draft: false
           prerelease: false
+          make_latest: "true"
+
+      # ─── MajorVersionCommunication ─────────────────────────────────────
+      - name: Major-version notice
+        if: inputs.enable_major_version_notice && steps.check.outputs.released == 'true' && steps.major.outputs.is_major == 'true'
+        run: |
+          echo "::notice title=Major release::${{ github.repository }} released ${{ steps.ver.outputs.tag }}"
+          echo "::notice::Consumers pinning to v1.x should review UPGRADE_GUIDE.md before bumping their pin."
